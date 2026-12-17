@@ -55,6 +55,10 @@ curl -i http://localhost:3000/metrics
 If startup fails, read the structured error first. The configuration loader
 rejects missing `JWT_SECRET`, `IPFS_API_URL`, and `IPFS_JWT`, malformed positive
 integer settings, invalid booleans, and unsupported Stellar networks.
+Known placeholder credentials are rejected before database initialization.
+Rotation ages and missing timestamps are logged without credential values; see
+[`docs/SECRET_ROTATION.md`](./docs/SECRET_ROTATION.md) for timestamp and
+threshold configuration.
 
 ## Security response headers
 
