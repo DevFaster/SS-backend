@@ -158,8 +158,12 @@ export class CurveMigrationService implements ContractEventHandler {
   }
 
   private async recordProposal(event: DecodedSorobanEvent): Promise<void> {
-    const keyId = readEventString(event, ["key_id", "keyId", "creator_key_id"], 1);
-    const proposalId = readEventString(event, ["proposal_id", "proposalId", "id"], 2);
+    const keyId = readEventString(event, ["key_id", "keyId", "creator_key_id"], {
+      topicIndex: 1,
+    });
+    const proposalId = readEventString(event, ["proposal_id", "proposalId", "id"], {
+      topicIndex: 2,
+    });
     if (!keyId || !proposalId) return;
 
     const timelockSeconds = readEventNumber(event, ["timelock", "timelock_expiry", "delay"]);
@@ -194,7 +198,9 @@ export class CurveMigrationService implements ContractEventHandler {
   }
 
   private async recordExecution(event: DecodedSorobanEvent): Promise<void> {
-    const proposalId = readEventString(event, ["proposal_id", "proposalId", "id"], 1);
+    const proposalId = readEventString(event, ["proposal_id", "proposalId", "id"], {
+      topicIndex: 1,
+    });
     if (!proposalId) return;
 
     const existing = await this.curveMigrationRepository.findByProposalId(proposalId);
