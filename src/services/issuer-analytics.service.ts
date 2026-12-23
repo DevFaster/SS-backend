@@ -7,6 +7,7 @@ import { InvoiceStatus, InvestmentStatus } from "../types/enums";
 import { ServiceError } from "../utils/service-error";
 import { TtlCache } from "../lib/ttl-cache";
 import { percentageNumber } from "../utils/percentage.utils";
+import { issuerAnalyticsQueryLimiter } from "../lib/query-concurrency-limiter";
 
 export type AnalyticsRange = "30d" | "90d" | "all";
 
@@ -17,6 +18,8 @@ export function isValidAnalyticsRange(value: string): value is AnalyticsRange {
 }
 
 const CAPITAL_RAISED_STATUSES = [InvestmentStatus.CONFIRMED, InvestmentStatus.SETTLED];
+const INVOICE_PAGE_SIZE = 500;
+const INVESTMENT_INVOICE_BATCH_SIZE = 200;
 
 export interface InvestorCountPoint {
   /** ISO date (daily) or ISO week/month key, depending on granularity. */
@@ -163,49 +166,79 @@ export class IssuerAnalyticsService {
     const start = rangeStart(range, now);
     const granularity = granularityFor(range);
 
-    const invoices = start
-      ? await invoiceRepo
-          .createQueryBuilder("invoice")
-          .where("invoice.seller_id = :issuerId", { issuerId })
-          .andWhere("invoice.created_at >= :start", { start })
-          .getMany()
-      : await invoiceRepo.find({ where: { sellerId: issuerId } });
-
-    if (invoices.length === 0) {
-      return {
-        issuerId,
-        range,
-        granularity,
-        totalCapitalRaised: "0.0000",
-        avgDaysToFullFunding: null,
-        onTimeRepaymentRate: null,
-        reputationScore: 0,
-        investorCountTrend: [],
-        generatedAt: now.toISOString(),
-      };
-    }
-
-    const invoiceIds = invoices.map((invoice) => invoice.id);
-    const invoiceById = new Map(invoices.map((invoice) => [invoice.id, invoice]));
-
-    const investments = await investmentRepo
-      .createQueryBuilder("investment")
-      .where("investment.invoice_id IN (:...invoiceIds)", { invoiceIds })
-      .getMany();
-
-    // ---- total capital raised ----
     let totalCapitalRaised = new Decimal(0);
-    for (const investment of investments) {
-      if (CAPITAL_RAISED_STATUSES.includes(investment.status)) {
-        totalCapitalRaised = totalCapitalRaised.plus(new Decimal(investment.investmentAmount));
-      }
-    }
-
-    // ---- avg days to full funding ----
     const fundingDurations: number[] = [];
-    for (const invoice of invoices) {
-      if (invoice.status !== InvoiceStatus.FUNDED && invoice.status !== InvoiceStatus.SETTLED) {
-        continue;
+    const investorsByPeriod = new Map<string, Set<string>>();
+    let settledInvoiceCount = 0;
+    let onTimeInvoiceCount = 0;
+    let cursorId: string | undefined;
+
+    while (true) {
+      const invoiceQuery = invoiceRepo
+        .createQueryBuilder("invoice")
+        .where("invoice.seller_id = :issuerId", { issuerId });
+      if (start) {
+        invoiceQuery.andWhere("invoice.created_at >= :start", { start });
+        invoiceQuery.andWhere("invoice.created_at <= :end", { end: now });
+      }
+      if (cursorId) {
+        invoiceQuery.andWhere("invoice.id > :cursorId", { cursorId });
+      }
+
+      const invoices = await issuerAnalyticsQueryLimiter.run(() =>
+        invoiceQuery
+          .orderBy("invoice.id", "ASC")
+          .take(INVOICE_PAGE_SIZE)
+          .getMany(),
+      );
+      if (invoices.length === 0) break;
+
+      const invoiceIds = invoices.map((invoice) => invoice.id);
+      const investmentsByInvoice = new Map<string, Date>();
+      const investmentBatches: string[][] = [];
+      for (let index = 0; index < invoiceIds.length; index += INVESTMENT_INVOICE_BATCH_SIZE) {
+        investmentBatches.push(invoiceIds.slice(index, index + INVESTMENT_INVOICE_BATCH_SIZE));
+      }
+      const investmentGroups = await Promise.all(
+        investmentBatches.map((batch) =>
+          issuerAnalyticsQueryLimiter.run(() =>
+            investmentRepo
+              .createQueryBuilder("investment")
+              .where("investment.invoice_id IN (:...invoiceIds)", { invoiceIds: batch })
+              .getMany(),
+          ),
+        ),
+      );
+
+      for (const investmentGroup of investmentGroups) {
+        for (const investment of investmentGroup) {
+          if (CAPITAL_RAISED_STATUSES.includes(investment.status)) {
+            totalCapitalRaised = totalCapitalRaised.plus(new Decimal(investment.investmentAmount));
+            const latest = investmentsByInvoice.get(investment.invoiceId);
+            if (!latest || investment.createdAt > latest) {
+              investmentsByInvoice.set(investment.invoiceId, investment.createdAt);
+            }
+          }
+
+          const key = periodKey(investment.createdAt, granularity);
+          const investors = investorsByPeriod.get(key) ?? new Set<string>();
+          investors.add(investment.investorId);
+          investorsByPeriod.set(key, investors);
+        }
+      }
+
+      for (const invoice of invoices) {
+        if (invoice.status === InvoiceStatus.FUNDED || invoice.status === InvoiceStatus.SETTLED) {
+          const fundedAt = investmentsByInvoice.get(invoice.id);
+          if (fundedAt) fundingDurations.push(daysBetween(invoice.createdAt, fundedAt));
+        }
+        if (invoice.status === InvoiceStatus.SETTLED) {
+          settledInvoiceCount++;
+          const dueDate = new Date(invoice.dueDate);
+          if (invoice.updatedAt.getTime() <= dueDate.getTime() + 24 * 60 * 60 * 1000 - 1) {
+            onTimeInvoiceCount++;
+          }
+        }
       }
       const backing = investments.filter(
         (investment) =>
@@ -219,6 +252,7 @@ export class IssuerAnalyticsService {
       );
       fundingDurations.push(daysBetween(invoice.createdAt, fundedAt));
     }
+
     const avgDaysToFullFunding =
       fundingDurations.length > 0
         ? Number(
@@ -239,15 +273,6 @@ export class IssuerAnalyticsService {
 
     const reputationScore = onTimeRepaymentRate ?? 0;
 
-    // ---- investor count trend ----
-    const investorsByPeriod = new Map<string, Set<string>>();
-    for (const investment of investments) {
-      if (!invoiceById.has(investment.invoiceId)) continue; // defensive; invoiceIds is exact
-      const key = periodKey(investment.createdAt, granularity);
-      const set = investorsByPeriod.get(key) ?? new Set<string>();
-      set.add(investment.investorId);
-      investorsByPeriod.set(key, set);
-    }
     const investorCountTrend = Array.from(investorsByPeriod.entries())
       .map(([period, investorIds]) => ({ period, investorCount: investorIds.size }))
       .sort((a, b) => (a.period < b.period ? -1 : a.period > b.period ? 1 : 0));

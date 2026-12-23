@@ -6,6 +6,12 @@ import cors from "cors";
 import helmet from "helmet";
 import express, { Request } from "express";
 
+import {
+  createFramePolicyMiddleware,
+  createSecurityHeaderPolicies,
+  getHelmetOptions,
+  validateSecurityHeaderPolicies,
+} from "./config/security-headers";
 import { createErrorMiddleware, notFoundMiddleware } from "./middleware/error.middleware";
 import { applyRateLimiters } from "./middleware/rate-limit.middleware";
 import { createRequestObservabilityMiddleware } from "./middleware/request-observability.middleware";
@@ -417,6 +423,9 @@ export function createApp({
     configuredMaintenanceMode ?? new MaintenanceModeService(config?.maintenance);
   setSettlementMetricsRegistry(metricsRegistry);
   setReliabilityMetricsRegistry(metricsRegistry);
+  const nodeEnv = http?.nodeEnv ?? config?.nodeEnv ?? process.env.NODE_ENV ?? "development";
+  const securityHeaderPolicies = createSecurityHeaderPolicies(nodeEnv);
+  validateSecurityHeaderPolicies(nodeEnv, securityHeaderPolicies);
 
   // ✅ FIX TRUST PROXY
   if (http?.trustProxy !== undefined) {
@@ -434,7 +443,8 @@ export function createApp({
     })
   );
 
-  app.use(helmet());
+  app.use(helmet(getHelmetOptions(securityHeaderPolicies.api)));
+  app.use(createFramePolicyMiddleware(securityHeaderPolicies));
 
   app.use(
     cors({
@@ -896,6 +906,7 @@ export function createApp({
   }
 
   if (config?.admin?.ipWhitelist?.length) {
+    const ipAllowlistService = new AdminIpAllowlistService(dataSource, config.admin.ipWhitelist);
     app.use(
       "/api/v1/admin",
       createAdminRouter({
