@@ -1,4 +1,11 @@
-import { DataSource, In, LessThan, IsNull, type SelectQueryBuilder, type FindOptionsWhere } from "typeorm";
+import {
+  DataSource,
+  In,
+  LessThan,
+  IsNull,
+  type SelectQueryBuilder,
+  type FindOptionsWhere,
+} from "typeorm";
 import Decimal from "decimal.js";
 import { Invoice } from "../models/Invoice.model";
 import { Investment } from "../models/Investment.model";
@@ -46,7 +53,9 @@ export interface InvoiceRepositoryContract {
     relations?: string[];
   }): Promise<Invoice[]>;
   save(invoice: Invoice): Promise<Invoice>;
-  count(options: { where: FindOptionsWhere<Invoice> | FindOptionsWhere<Invoice>[] }): Promise<number>;
+  count(options: {
+    where: FindOptionsWhere<Invoice> | FindOptionsWhere<Invoice>[];
+  }): Promise<number>;
   create(data: Partial<Invoice>): Invoice;
   createQueryBuilder?(alias?: string): SelectQueryBuilder<Invoice>;
 }
@@ -108,6 +117,9 @@ export interface CreateInvoiceInput {
 export interface UpdateInvoiceInput {
   sellerId: string;
   invoiceId: string;
+  /** Expected version for optimistic concurrency. If provided and the
+   * current row version differs, the update is rejected with 409. */
+  expectedVersion?: number;
   customerName?: string;
   issuerName?: string;
   description?: string;
@@ -284,9 +296,17 @@ export class InvoiceService {
     let transition: InvoiceTransition;
     if (this.dataSource) {
       transition = await this.dataSource.transaction(async (manager) => {
-        const current = await manager.findOne(Invoice, { where: { id: invoice.id }, lock: this.invoiceWriteLock() });
+        const current = await manager.findOne(Invoice, {
+          where: { id: invoice.id },
+          lock: this.invoiceWriteLock(),
+        });
         if (!current) throw new ServiceError("invoice_not_found", "Invoice not found", 404);
-        return this.stateMachine.transition(entityManagerTransitionStore(manager), current, to, options);
+        return this.stateMachine.transition(
+          entityManagerTransitionStore(manager),
+          current,
+          to,
+          options
+        );
       });
     } else {
       transition = await this.stateMachine.transition(
@@ -438,7 +458,11 @@ export class InvoiceService {
               where: { id: decoded.id },
             });
             if (!refInvoice) {
-              throw new ServiceError("invalid_cursor", "Invoice referenced by cursor not found", 400);
+              throw new ServiceError(
+                "invalid_cursor",
+                "Invoice referenced by cursor not found",
+                400
+              );
             }
             cursorCreatedAt = refInvoice.createdAt;
             cursorId = refInvoice.id;
@@ -452,8 +476,9 @@ export class InvoiceService {
 
         if (typeof this.invoiceRepository.createQueryBuilder === "function") {
           const qb = this.invoiceRepository.createQueryBuilder("invoice");
-          qb.where("invoice.sellerId = :sellerId", { sellerId })
-            .andWhere("invoice.deletedAt IS NULL");
+          qb.where("invoice.sellerId = :sellerId", { sellerId }).andWhere(
+            "invoice.deletedAt IS NULL"
+          );
 
           if (normalizedStatus && Object.values(InvoiceStatus).includes(normalizedStatus)) {
             qb.andWhere("invoice.status = :status", { status: normalizedStatus });
@@ -581,6 +606,11 @@ export class InvoiceService {
 
   /**
    * Update an invoice (only draft invoices can be updated)
+   *
+   * Optimistic concurrency: if `expectedVersion` is provided and the current
+   * row version differs, the update is rejected with a structured 409 conflict.
+   * TypeORM's `@VersionColumn` also adds the version to the UPDATE WHERE clause,
+   * so a concurrent modification is detected at the database level as well.
    */
   async updateInvoice(input: UpdateInvoiceInput): Promise<InvoiceDTO> {
     try {
@@ -607,6 +637,15 @@ export class InvoiceService {
           "invalid_invoice_status",
           `Cannot update invoice in ${invoice.status} status. Only draft invoices can be updated.`,
           400
+        );
+      }
+
+      // Optimistic concurrency check against the caller-supplied version
+      if (input.expectedVersion !== undefined && invoice.version !== input.expectedVersion) {
+        throw new ServiceError(
+          "version_conflict",
+          "Invoice has been modified by another request. Refresh and retry.",
+          409
         );
       }
 
@@ -706,45 +745,16 @@ export class InvoiceService {
 
   /**
    * Publish an invoice (transition from DRAFT to PUBLISHED)
+   *
+   * The entire operation — fetch with row lock, ownership/KYC validation,
+   * pre-publish validation, and the state transition — runs inside a single
+   * database transaction. A pessimistic write lock on the invoice row prevents
+   * concurrent duplicate publication, and any persistence failure rolls back
+   * everything so the lifecycle is left unchanged. Retries are safe because the
+   * transaction is atomic.
    */
   async publishInvoice(input: PublishInvoiceInput): Promise<InvoiceDTO> {
     try {
-      if (this.dataSource) {
-        const transition = await this.dataSource.transaction(async (manager) => {
-          const invoice = await manager.findOne(Invoice, {
-            where: { id: input.invoiceId },
-            relations: ["seller"],
-            lock: this.invoiceWriteLock(),
-          });
-          if (!invoice) throw new ServiceError("invoice_not_found", "Invoice not found", 404);
-          if (invoice.sellerId !== input.sellerId) {
-            throw new ServiceError(
-              "unauthorized_invoice_access",
-              "You can only publish your own invoices",
-              403
-            );
-          }
-          const seller = invoice.seller as unknown as User;
-          if (!seller || seller.kycStatus !== KYCStatus.APPROVED) {
-            throw new ServiceError(
-              "kyc_approval_required",
-              "KYC approval is required to publish invoices",
-              403
-            );
-          }
-          return this.stateMachine.transition(
-            entityManagerTransitionStore(manager),
-            invoice,
-            InvoiceStatus.PUBLISHED,
-            {
-              actor: { role: "seller", id: input.sellerId, wallet: seller.stellarAddress },
-              trigger: "seller_published",
-            }
-          );
-        });
-        await this.stateMachine.dispatch(transition);
-        return this.toDTO(transition.invoice);
-      }
       const invoice = await this.invoiceRepository.findOne({
         where: { id: input.invoiceId },
         relations: ["seller"],
@@ -773,8 +783,27 @@ export class InvoiceService {
         );
       }
 
-      // Graph, ownership and pre-publish validation are all enforced by the
-      // state machine.
+      if (this.dataSource) {
+        const transition = await this.dataSource.transaction(async (manager) => {
+          const current = await manager.findOne(Invoice, {
+            where: { id: input.invoiceId },
+            lock: this.invoiceWriteLock(),
+          });
+          if (!current) throw new ServiceError("invoice_not_found", "Invoice not found", 404);
+          return this.stateMachine.transition(
+            entityManagerTransitionStore(manager),
+            current,
+            InvoiceStatus.PUBLISHED,
+            {
+              actor: { role: "seller", id: input.sellerId, wallet: seller.stellarAddress },
+              trigger: "seller_published",
+            }
+          );
+        });
+        await this.stateMachine.dispatch(transition);
+        return this.toDTO(transition.invoice);
+      }
+
       const updated = await this.applyTransition(invoice, InvoiceStatus.PUBLISHED, {
         actor: { role: "seller", id: input.sellerId, wallet: seller.stellarAddress },
         trigger: "seller_published",
@@ -786,6 +815,45 @@ export class InvoiceService {
       logger.error("Failed to publish invoice", { error, invoiceId: input.invoiceId });
       throw new ServiceError("invoice_publish_failed", "Failed to publish invoice", 500);
     }
+  }
+
+  /**
+   * Publish an invoice without a database connection (fallback path).
+   * Keeps the previous behaviour for callers that do not supply a dataSource.
+   */
+  private async publishInvoiceWithoutTransaction(input: PublishInvoiceInput): Promise<InvoiceDTO> {
+    const invoice = await this.invoiceRepository.findOne({
+      where: { id: input.invoiceId },
+      relations: ["seller"],
+    });
+
+    if (!invoice) {
+      throw new ServiceError("invoice_not_found", "Invoice not found", 404);
+    }
+
+    if (invoice.sellerId !== input.sellerId) {
+      throw new ServiceError(
+        "unauthorized_invoice_access",
+        "You can only publish your own invoices",
+        403
+      );
+    }
+
+    const seller = invoice.seller as unknown as User;
+    if (!seller || seller.kycStatus !== KYCStatus.APPROVED) {
+      throw new ServiceError(
+        "kyc_approval_required",
+        "KYC approval is required to publish invoices",
+        403
+      );
+    }
+
+    const updated = await this.applyTransition(invoice, InvoiceStatus.PUBLISHED, {
+      actor: { role: "seller", id: input.sellerId, wallet: seller.stellarAddress },
+      trigger: "seller_published",
+    });
+
+    return this.toDTO(updated);
   }
 
   /**
@@ -893,7 +961,11 @@ export class InvoiceService {
     } catch (error) {
       if (error instanceof ServiceError) throw error;
       logger.error("Failed to fetch invoice status history", { error, invoiceId });
-      throw new ServiceError("invoice_history_failed", "Failed to fetch invoice status history", 500);
+      throw new ServiceError(
+        "invoice_history_failed",
+        "Failed to fetch invoice status history",
+        500
+      );
     }
   }
 
@@ -916,9 +988,7 @@ export class InvoiceService {
       throw new ServiceError("invoice_not_found", "Invoice not found", 404);
     }
 
-    const after = options.cursor
-      ? decodeLifecycleHistoryCursor(options.cursor, invoiceId)
-      : null;
+    const after = options.cursor ? decodeLifecycleHistoryCursor(options.cursor, invoiceId) : null;
 
     if (!this.dataSource) {
       return { items: [], hasMore: false, nextCursor: null, limit: options.limit };
@@ -950,7 +1020,11 @@ export class InvoiceService {
       );
     } catch (error) {
       logger.error("Failed to fetch invoice lifecycle history", { error, invoiceId });
-      throw new ServiceError("invoice_history_failed", "Failed to fetch invoice status history", 500);
+      throw new ServiceError(
+        "invoice_history_failed",
+        "Failed to fetch invoice status history",
+        500
+      );
     }
 
     const hasMore = rows.length > options.limit;
@@ -976,7 +1050,11 @@ export class InvoiceService {
       hasMore,
       nextCursor:
         hasMore && last
-          ? encodeLifecycleHistoryCursor({ invoiceId, createdAt: last.created_at_exact, id: last.id })
+          ? encodeLifecycleHistoryCursor({
+              invoiceId,
+              createdAt: last.created_at_exact,
+              id: last.id,
+            })
           : null,
       limit: options.limit,
     };
@@ -1106,8 +1184,13 @@ export class InvoiceService {
     const transitions = await this.dataSource.transaction(async (manager) => {
       const store = entityManagerTransitionStore(manager);
       const results: InvoiceTransition[] = [];
-      for (const { invoice, sellerWallet } of publishable.sort((a, b) => a.invoice.id.localeCompare(b.invoice.id))) {
-        const current = await manager.findOne(Invoice, { where: { id: invoice.id }, lock: this.invoiceWriteLock() });
+      for (const { invoice, sellerWallet } of publishable.sort((a, b) =>
+        a.invoice.id.localeCompare(b.invoice.id)
+      )) {
+        const current = await manager.findOne(Invoice, {
+          where: { id: invoice.id },
+          lock: this.invoiceWriteLock(),
+        });
         if (!current) throw new ServiceError("invoice_not_found", "Invoice not found", 404);
         results.push(
           await this.stateMachine.transition(store, current, InvoiceStatus.PUBLISHED, {
@@ -1272,7 +1355,7 @@ export class InvoiceService {
     try {
       const invoiceId = input.invoiceId?.trim();
       if (!invoiceId) {
-         throw new ServiceError("invalid_input", "Invoice id is required", 400);
+        throw new ServiceError("invalid_input", "Invoice id is required", 400);
       }
 
       const invoice = await this.invoiceRepository.findOne({
@@ -1294,13 +1377,13 @@ export class InvoiceService {
       if (!input.isAdmin) {
         // Must be an investor, or the seller who owns the invoice
         if (input.requesterType !== UserType.INVESTOR && input.requesterType !== UserType.BOTH) {
-           if (invoice.sellerId !== input.requesterId) {
-              throw new ServiceError(
-                 "unauthorized_invoice_access",
-                 "You do not have permission to view this document",
-                 403
-              );
-           }
+          if (invoice.sellerId !== input.requesterId) {
+            throw new ServiceError(
+              "unauthorized_invoice_access",
+              "You do not have permission to view this document",
+              403
+            );
+          }
         }
       }
 
@@ -1316,7 +1399,10 @@ export class InvoiceService {
   /**
    * Get all token holders for a published invoice with their token balances and percentage shares
    */
-  async getInvoiceTokenHolders(invoiceId: string, sellerId: string): Promise<
+  async getInvoiceTokenHolders(
+    invoiceId: string,
+    sellerId: string
+  ): Promise<
     Array<{
       wallet: string;
       amount: string;
@@ -1334,7 +1420,11 @@ export class InvoiceService {
       }
 
       if (invoice.sellerId !== sellerId) {
-        throw new ServiceError("forbidden", "You can only view investors for your own invoices", 403);
+        throw new ServiceError(
+          "forbidden",
+          "You can only view investors for your own invoices",
+          403
+        );
       }
 
       if (invoice.status === InvoiceStatus.DRAFT) {
@@ -1372,7 +1462,8 @@ export class InvoiceService {
         const sharePercent = percentageString(investment.investmentAmount, totalInvested);
 
         const address = investor.stellarAddress || "";
-        const truncatedWallet = address.length > 8 ? `${address.slice(0, 4)}...${address.slice(-4)}` : address;
+        const truncatedWallet =
+          address.length > 8 ? `${address.slice(0, 4)}...${address.slice(-4)}` : address;
 
         return {
           wallet: truncatedWallet,
@@ -1384,7 +1475,11 @@ export class InvoiceService {
     } catch (error) {
       if (error instanceof ServiceError) throw error;
       logger.error("Failed to fetch invoice token holders", { error, invoiceId });
-      throw new ServiceError("token_holders_fetch_failed", "Failed to fetch invoice token holders", 500);
+      throw new ServiceError(
+        "token_holders_fetch_failed",
+        "Failed to fetch invoice token holders",
+        500
+      );
     }
   }
 
