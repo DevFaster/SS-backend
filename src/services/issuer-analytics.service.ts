@@ -169,11 +169,11 @@ export class IssuerAnalyticsService {
     let totalCapitalRaised = new Decimal(0);
     const fundingDurations: number[] = [];
     const investorsByPeriod = new Map<string, Set<string>>();
-    let settledInvoiceCount = 0;
-    let onTimeInvoiceCount = 0;
+    let _settledInvoiceCount = 0;
+    let _onTimeInvoiceCount = 0;
     let cursorId: string | undefined;
 
-    while (true) {
+    for (;;) {
       const invoiceQuery = invoiceRepo
         .createQueryBuilder("invoice")
         .where("invoice.seller_id = :issuerId", { issuerId });
@@ -233,10 +233,10 @@ export class IssuerAnalyticsService {
           if (fundedAt) fundingDurations.push(daysBetween(invoice.createdAt, fundedAt));
         }
         if (invoice.status === InvoiceStatus.SETTLED) {
-          settledInvoiceCount++;
+          _settledInvoiceCount++;
           const dueDate = new Date(invoice.dueDate);
           if (invoice.updatedAt.getTime() <= dueDate.getTime() + 24 * 60 * 60 * 1000 - 1) {
-            onTimeInvoiceCount++;
+            _onTimeInvoiceCount++;
           }
         }
       }

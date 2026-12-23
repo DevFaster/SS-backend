@@ -3,7 +3,6 @@ import { DataSource } from "typeorm";
 import { Request, Response, NextFunction } from "express";
 
 import {
-  dynamicIpWhitelistMiddleware,
   ipWhitelistMiddleware,
 } from "@/middleware/ip-whitelist.middleware";
 import { createAuthMiddleware, requireAdmin } from "@/middleware/auth.middleware";
@@ -177,6 +176,7 @@ export function createAdminRouter({
   horizonCursorHealth,
   fraudReportService,
   revenueAnomalyService,
+  ipAllowlistService,
 }: AdminRouterDependencies): Router {
   const router = Router();
 
