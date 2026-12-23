@@ -172,6 +172,7 @@ export class IssuerAnalyticsService {
     let _settledInvoiceCount = 0;
     let _onTimeInvoiceCount = 0;
     let cursorId: string | undefined;
+    const allInvoices: Invoice[] = [];
 
     for (;;) {
       const invoiceQuery = invoiceRepo
@@ -192,6 +193,7 @@ export class IssuerAnalyticsService {
           .getMany(),
       );
       if (invoices.length === 0) break;
+      allInvoices.push(...invoices);
 
       const invoiceIds = invoices.map((invoice) => invoice.id);
       const investmentsByInvoice = new Map<string, Date>();
@@ -240,17 +242,6 @@ export class IssuerAnalyticsService {
           }
         }
       }
-      const backing = investments.filter(
-        (investment) =>
-          investment.invoiceId === invoice.id && CAPITAL_RAISED_STATUSES.includes(investment.status)
-      );
-      if (backing.length === 0) continue;
-
-      const fundedAt = backing.reduce(
-        (latest, investment) => (investment.createdAt > latest ? investment.createdAt : latest),
-        backing[0]!.createdAt
-      );
-      fundingDurations.push(daysBetween(invoice.createdAt, fundedAt));
     }
 
     const avgDaysToFullFunding =
@@ -261,7 +252,7 @@ export class IssuerAnalyticsService {
         : null;
 
     // ---- on-time repayment rate ----
-    const settledInvoices = invoices.filter((invoice) => invoice.status === InvoiceStatus.SETTLED);
+    const settledInvoices = allInvoices.filter((invoice) => invoice.status === InvoiceStatus.SETTLED);
     let onTimeRepaymentRate: number | null = null;
     if (settledInvoices.length > 0) {
       const onTime = settledInvoices.filter((invoice) => {
